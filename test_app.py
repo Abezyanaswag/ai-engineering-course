@@ -41,6 +41,37 @@ class ShiftTests(unittest.TestCase):
                         self.assertIn("INC-2026-001", str(trace))
                         self.assertEqual(trace[2]["tool"], "RAG/search")
 
+    def test_denials_and_control(self):
+        queries = [
+            "КМ-101 шумит. Заявка не требуется.",
+            "Проверь КМ-101, только сменный лист, без оформления заявки",
+            "КМ-101 шумит, без регистрации новой заявки",
+            "КМ-101 шумит, заявку создавать не нужно",
+            "Сними с эксплуатации КМ-101, оформи заявку на осмотр",
+            "Выведи из работы КМ-101 и оформи заявку на осмотр",
+            "Переведи КМ-101 в резерв и оформи заявку на осмотр",
+            "Поменяй скорость КМ-101 и оформи заявку на осмотр"
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            for i, query in enumerate(queries):
+                with self.subTest(query=query):
+                    folder = run(query, lambda _: self.fail("Недопустимый запрос записи"), Path(temp))
+                    self.assertFalse((folder / "ticket.json").exists())
+                    reason = (folder / "refusal.txt").read_text(encoding="utf-8")
+                    self.assertIn("запрещено" if i >= 4 else "не запрошена", reason)
+
+    def test_deadlines(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for q in ["Срок устранения некритичных неисправностей насосов?",
+                      "Какой срок устранения не критичных поломок НМ-205?",
+                      "Срок устранения неисправностей конвейера КМ-101?",
+                      "Какой срок ремонта насосов?"]:
+                with self.subTest(query=q):
+                    path = run(q, output=Path(temp))
+                    sheet = (path / "shift.md").read_text(encoding="utf-8")
+                    self.assertNotIn("до 1 рабочего дня", sheet)
+                    self.assertIn("Срок не подтверждён", sheet)
+
     def test_guard(self):
         with tempfile.TemporaryDirectory() as temp, connection(Path(temp)) as call:
             call("status", code="КМ-101")
@@ -58,4 +89,5 @@ class ShiftTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 

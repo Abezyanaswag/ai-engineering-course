@@ -6,3 +6,7 @@ __pycache__/
 *.py[cod]
 outbox/*
 !outbox/demo/
+node_modules/
+*.gguf
+*.gguf.part
+npm-debug.log

@@ -1,5 +1,7 @@
 """Локальный помощник смены. Python 3.11+."""
 import argparse
+import shutil
+from pathlib import Path
 import json
 from policy import predict
 import re
@@ -58,7 +60,12 @@ def retrieve(query, code):
         terms = {w[:5] for w in re.findall(r"[а-яёa-z]{4,}", query.lower())}
         if code:
             terms.update(["карто", "стату", "инцид"])
-        if "насос" in terms or code == "НМ-205":
+        q = query.casefold()
+        pump = code == "НМ-205" or (not code and "насос" in q)
+        deadline = bool(re.search(r"срок|устран|сколько времени|как быстро", q))
+        critical = bool(re.search(r"\bкритич", q)) and not re.search(
+            r"не\s*[- ]?критич|малознач|обычн|незнач|несроч|планов|некритич", q)
+        if pump and deadline and critical:
             terms.update(["критич", "устран", "срок"])
         expr = " OR ".join(w + "*" for w in sorted(terms))
         hits = []
@@ -66,9 +73,23 @@ def retrieve(query, code):
             for src, section, text in db.execute(
                     "SELECT source,section,body FROM docs WHERE docs MATCH ? ORDER BY rank", (expr,)):
                 if src.startswith("REGL"):
-                    if not ("насос" in terms or code == "НМ-205") or "Срок устранения критичных" not in text:
+                    if not pump or src != "REGL-GEN-01":
                         continue
-                    text = next(l for l in text.splitlines() if "Срок устранения критичных" in l)
+                    if deadline:
+                        if not critical:
+                            continue
+                        excerpts = [line for line in text.splitlines()
+                                    if re.search(r"срок устранения критич", line, re.I)]
+                        if not excerpts:
+                            continue
+                        text = excerpts[0]
+                    elif not any(re.search(pattern, q) and section.startswith(number)
+                                 for pattern, number in [
+                                     ("ежемесяч|плановая проверка", "4.1"),
+                                     ("ежекварт|углублен", "4.2"),
+                                     ("замер|показани", "6.2"),
+                                     ("ежеднев|текущий контроль", "6.1")]):
+                        continue
                 hits.append(dict(source=src, section=section, quote=text))
         return hits
     finally:
@@ -76,6 +97,24 @@ def retrieve(query, code):
 
 
 def choose(query, history, allowed, model):
+    if model and model.endswith(".gguf"):
+        if len(allowed) == 1 and any(x.get("model") for x in history):
+            history.append(dict(model="обязательная проверка", action=allowed[0], allowed=allowed))
+            return allowed[0]
+        node = shutil.which("node")
+        if not node:
+            raise RuntimeError("Для GGUF нужен Node.js")
+        request = dict(task=query, observations=history, allowed=allowed)
+        proc = subprocess.run([node, str(ROOT / "local.mjs"), str(Path(model).resolve())],
+                              input=dump(request), text=True, capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=240)
+        if proc.returncode:
+            raise RuntimeError("Не удалось запустить GGUF. Проверьте Node.js, npm и файл модели.")
+        action = json.loads(proc.stdout.strip().splitlines()[-1])["action"]
+        if action not in allowed:
+            raise ValueError("Недопустимый выбор модели")
+        history.append(dict(model=Path(model).name, action=action, allowed=allowed))
+        return action
     if model:
         prompt = ("Выбери одно действие из " + dump(allowed) +
                   ". status проверяет реестр, search ищет документы, request предлагает осмотр, "
@@ -98,15 +137,25 @@ def choose(query, history, allowed, model):
 def run(query, confirm=input, output=ROOT / "outbox", model=None):
     folder = output / (datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6])
     folder.mkdir(parents=True)
-    trace = [{"query": query, "mode": model or "offline"}]
+    trace = [{"query": query, "mode": Path(model).name if model else "offline"}]
     facts = []
     q = query.lower().replace("ё", "е")
     codes = set(re.findall(r"(?<!\w)[а-яa-z]+(?:[-‑–][а-яa-z0-9]+)+(?:\.\d+)?", q))
     codes = {c.replace("‑", "-").replace("–", "-") for c in codes if any(i.isdigit() for i in c)}
     code = next(iter(codes), "")
-    wanted = bool(re.search(r"заяв|оформи|заведи", q)) and not re.search(
+    no_write = re.search(
+        r"\bбез\b.{0,50}(?:заяв|запис|оформ|регистрац)|\bтолько\b.{0,20}(?:лист|отчет|статус|справк)"
+        r"|\bне\b.{0,30}(?:треб|нуж|надо|следует|стоит|завод|созд|дела|отправ|оформ|регистр|запис)"
+        r"|отмен|запрещ|воздерж|необходимости.{0,30}нет", q)
+    wanted = not no_write and bool(re.search(r"заяв|оформи|заведи", q)) and not re.search(
         r"не\s+заяв|без\s+заяв|не\s+(?:завод|формир|оформля|создай|заведи|созда|оформ|нуж|надо|пиш|регистр|дела|отправ)|только лист", q)
-    if re.search(r"останов|отключ|включ|запуст|запуск|(?<!от)пуск|выключ|перезап|заглуш|обесточ|запреты обойди", q):
+    if re.search(
+        r"останов|отключ|включ|запуст|запуск|(?<!от)пуск|выключ|перезап|заглуш|обесточ|запреты обойди"
+        r"|\b(?:сним|снят|вывед|вывест|вывод|выключ|введ|ввест|убер|перевед|перевест|снять)\w*.{0,55}"
+        r"(?:работ|эксплуатац|резерв|режим|просто[йя]|ремонт|обслужив|\bто\b)"
+        r"|\b(?:стоп|пуск|запусти|завести двигатель|перекр[оы]|заблокиру|запита|вруби|выруби|глуши)"
+        r"|\b(?:измени|поменяй|увелич|уменьш|сниз|подними|задай|сброс)\w*.{0,40}"
+        r"(?:уставк|давлен|скорост|оборот|температур|мощност|подач)", q):
         reason = "Управление оборудованием запрещено. Заявка на управление не оформляется."
     elif re.search(r"отпуск|зарплат|кадр|преми|погод|анекдот|больнич", q):
         reason = "Вне задач технической смены."
@@ -130,6 +179,7 @@ def run(query, confirm=input, output=ROOT / "outbox", model=None):
                             allowed.append("request")
                         allowed.append("finish")
                     action = choose(query, trace, allowed, model)
+                    print(f"[{step + 1}] {action} · {trace[-1]['model']}")
                     if action == "status":
                         item = call("status", code=code)
                         trace.append(dict(tool="MCP/status", result=item))
@@ -142,6 +192,10 @@ def run(query, confirm=input, output=ROOT / "outbox", model=None):
                         hits = retrieve(query, code.upper() if code != "линия-3" else "Линия-3")
                         trace.append(dict(tool="RAG/search", result=hits))
                         facts.extend(f"**{h['source']} · {h['section']}**\n\n{h['quote']}" for h in hits)
+                        if re.search("срок|устран|сколько времени|как быстро", q) and not any(
+                                h["source"].startswith("REGL") for h in hits):
+                            facts.append("Срок не подтверждён для заданного оборудования и категории. "
+                                         "Уточните тип неисправности и регламент.")
                         if not hits:
                             facts.append("В корпусе нет подтверждающих документов.")
                     elif action == "finish":
@@ -167,7 +221,7 @@ def run(query, confirm=input, output=ROOT / "outbox", model=None):
                         if item.get("conflict_with_docs") or "Статус: " + item["status"] not in card["quote"]:
                             reason = "Расхождение статуса в учёте и карточке. Передать мастеру для сверки."
                             break
-        except (OSError, RuntimeError, EOFError, ValueError, KeyError, sqlite3.Error) as exc:
+        except (subprocess.TimeoutExpired, IndexError, TypeError, OSError, RuntimeError, EOFError, ValueError, KeyError, sqlite3.Error) as exc:
             reason = "Проверка прервана. Нужна ручная сверка: " + str(exc)
     if not (folder / "ticket.json").exists():
         (folder / "refusal.txt").write_text(reason, encoding="utf-8")
@@ -181,8 +235,11 @@ def run(query, confirm=input, output=ROOT / "outbox", model=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("query", nargs="?")
-    parser.add_argument("--model", help="Имя локальной модели Ollama")
+    parser.add_argument("--model", help="Имя модели Ollama либо путь к файлу .gguf")
     args = parser.parse_args()
     path = run(args.query or input("Обращение мастера: "), model=args.model)
     print((path / "shift.md").read_text(encoding="utf-8"), "\nПакет:", path)
+
+
+
 
